@@ -1,8 +1,6 @@
 struct ChunkInfo {
     // Use vec4 to match the Rust-side uniform layout (vec4-aligned)
     chunk_pos: vec4<f32>,
-    // camera position in world-space (vec4) for view-dependent culling/lighting
-    camera_pos: vec4<f32>,
     // size_x is the X/Z dimension (CHUNK_SIZE), size_y is the vertical (CHUNK_HEIGHT)
     size_x: u32,
     size_y: u32,
@@ -63,18 +61,18 @@ fn sample_density(pos: vec3<f32>) -> f32 {
     if (pos.y < terrain - 5.0 && cave_factor < 0.3) {
         return -1.0;
     }
-    return base_density;
+    return base_density - 20.0;
 }
 
 fn fbm(p: vec3<f32>) -> f32 {
     var value: f32 = 0.0;
-    var amplitude: f32 = 0.5;
-    var frequency: f32 = 1.0;
+    var amplitude: f32 = 3.0;
+    var frequency: f32 = 0.1;
     var pos: vec3<f32> = p;
-    for (var i: i32 = 0; i < 4; i = i + 1) {
+    for (var i: i32 = 0; i < 3; i = i + 1) {
         value = value + amplitude * noise3d(pos * frequency);
-        frequency = frequency * 2.0;
-        amplitude = amplitude * 0.5;
+        frequency = frequency * 5.0;
+        amplitude = amplitude * 0.33;
     }
     return value;
 }
@@ -111,44 +109,17 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 
 // write a triangle into the final vertex buffer using smooth per-vertex normals
 fn add_triangle(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>) {
-    // Backface cull the triangle based on a face normal and camera position
-    let face_normal = normalize(cross(b - a, c - a));
-    let centroid = (a + b + c) / 3.0;
-    let cam = chunk_info.camera_pos.xyz;
-    let view_dir = normalize(cam - centroid);
-    // If the face normal points away from the camera, skip emitting the triangle
-    if (dot(face_normal, view_dir) <= 0.0) {
-        return;
-    }
-
-    // Simple per-triangle ambient occlusion: sample density along the normal in a few steps
-    var occ: f32 = 0.0;
-    let steps: i32 = 4;
-    let step_size: f32 = 0.5;
-    for (var si: i32 = 1; si <= steps; si = si + 1) {
-        let t = f32(si) * step_size;
-        let spos = centroid + face_normal * t;
-        // if density is negative (solid), it contributes occlusion
-        let d = sample_density(spos);
-        if (d < 0.0) {
-            occ = occ + clamp(-d * 0.25, 0.0, 1.0);
-        }
-    }
-    let ao = clamp(1.0 - occ / f32(steps), 0.0, 1.0);
-
     let idx = atomicAdd(&vertex_count, 3u);
     let pA = vec4<f32>(a, 1.0);
     let pB = vec4<f32>(b, 1.0);
     let pC = vec4<f32>(c, 1.0);
-    // compute per-vertex normals from the density field (smooth shading) and store AO in w
+    // compute per-vertex normals from the density field (smooth shading)
     let nA = estimate_normal(a);
     let nB = estimate_normal(b);
     let nC = estimate_normal(c);
-    // store AO in normal.w scaled to [0,0.5] so it doesn't conflict with debug marker (>0.5)
-    let ao_scaled = ao * 0.5;
-    vertices[idx] = Vertex(pA, vec4<f32>(nA, ao_scaled));
-    vertices[idx + 1u] = Vertex(pB, vec4<f32>(nB, ao_scaled));
-    vertices[idx + 2u] = Vertex(pC, vec4<f32>(nC, ao_scaled));
+    vertices[idx] = Vertex(pA, vec4<f32>(nA, 0.0));
+    vertices[idx + 1u] = Vertex(pB, vec4<f32>(nB, 0.0));
+    vertices[idx + 2u] = Vertex(pC, vec4<f32>(nC, 0.0));
 }
 
 // Pass 1: for each cell compute a dual vertex (surface-net style)
@@ -290,53 +261,4 @@ fn emit_triangles(@builtin(global_invocation_id) global_id: vec3<u32>) {
         }
     }
 
-
-    // Sparse ghost voxel support: only emit when on the positive chunk face and only for a
-    // coarse grid (stride) so ghosts don't overwhelm the scene. This reduces z-fighting and
-    // prevents filling the screen when many cells are invalid.
-    // Emit only on positive boundaries: ix+1==size_x (+X), iy+1==size_y (+Y), iz+1==size_x (+Z).
-    // Use a stride to make ghosts very sparse (every 16th cell by default).
-    let sparse_stride: u32 = 16u;
-    let is_pos_x_boundary = (ix + 1u == size_x);
-    let is_pos_y_boundary = (iy + 1u == size_y);
-    let is_pos_z_boundary = (iz + 1u == size_x);
-
-    // Only consider sparse ghost emission when this cell is invalid (no dual-vertex).
-    // Restrict ghosts to the bottom layer (iy == 0) so we don't place ghost faces throughout the tall chunk.
-    if (cell_vertices[idx].w <= 0.05 && iy == 0u) {
-        // Check per-face conditions and a simple stride-based sparsity test.
-        let base = chunk_info.chunk_pos.xyz + vec3<f32>(f32(ix), f32(iy), f32(iz));
-        let eps: f32 = 0.005;
-        // Only emit ghosts if the cell is near the isosurface; sample the center density
-        // and skip ghosts in deep air/underground where density is far from zero.
-        let center_density = sample_density(base + vec3<f32>(0.5, 0.5, 0.5));
-        // Tighten threshold so only very close-to-surface cells produce ghosts
-        let ghost_threshold: f32 = 0.2; // only emit ghosts when |density| < threshold
-        // Also require the cell center to be at or below the surface (avoid ghosts in air above terrain)
-        if (abs(center_density) >= ghost_threshold || center_density > 0.1) { return; }
-
-        // +X face: emit if on +X boundary and sparse condition holds (use iz,iy for pattern)
-        if (is_pos_x_boundary && ((iz & (sparse_stride - 1u)) == 0u) && ((iy & (sparse_stride - 1u)) == 0u)) {
-            let x = base.x + 1.0 - eps;
-            let a0 = vec3<f32>(x, base.y, base.z);
-            let a1 = vec3<f32>(x, base.y, base.z + 1.0);
-            let a2 = vec3<f32>(x, base.y + 1.0, base.z + 1.0);
-            let a3 = vec3<f32>(x, base.y + 1.0, base.z);
-            add_triangle(a0, a1, a2);
-            add_triangle(a0, a2, a3);
-        }
-
-        // +Y ghost emission removed to avoid floating faces above surface
-
-        // +Z face: emit if on +Z boundary and sparse condition holds (use ix,iy for pattern)
-        if (is_pos_z_boundary && ((ix & (sparse_stride - 1u)) == 0u) && ((iy & (sparse_stride - 1u)) == 0u)) {
-            let z = base.z + 1.0 - eps;
-            let c0 = vec3<f32>(base.x, base.y, z);
-            let c1 = vec3<f32>(base.x + 1.0, base.y, z);
-            let c2 = vec3<f32>(base.x + 1.0, base.y + 1.0, z);
-            let c3 = vec3<f32>(base.x, base.y + 1.0, z);
-            add_triangle(c0, c1, c2);
-            add_triangle(c0, c2, c3);
-        }
-    }
 }

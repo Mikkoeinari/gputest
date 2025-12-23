@@ -104,7 +104,7 @@ impl Plugin for VoxelTerrainPlugin {
             // create pipelines during the Render schedule so RenderDevice is available and the resources
             // will be present when render graph nodes run
             .add_systems(Render, setup_voxel_pipeline)
-            .add_systems(ExtractSchedule, (clear_compute_issued, extract_chunks, extract_camera_pos))
+            .add_systems(ExtractSchedule, (clear_compute_issued, extract_chunks))
             .add_systems(Render, (prepare_gpu_chunks, queue_compute_work).chain())
             // Register the render-graph changes during the render app STARTUP so core nodes are present
             .add_systems(Startup, setup_render_graph_node_and_edge);
@@ -157,9 +157,10 @@ pub struct ChunkData {
 const CHUNK_SIZE: u32 = 16;
 // Use a tall chunk height (256) but only spawn chunks at y=0 to avoid vertical chunk allocation.
 const CHUNK_HEIGHT: u32 = 128;
-const VIEW_DISTANCE: i32 = 8;
+const VIEW_DISTANCE: i32 = 24;
 const MAX_LOD: u32 = 3;
 const ALIGN_STRIDE: u64 = 256;
+const MAX_VERTICES_MUL: usize = 1;
 
 #[derive(Resource, Debug)]
 struct GlobalCounterPool {
@@ -181,10 +182,8 @@ struct GpuVertex {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct GpuChunkInfo {
-    // chunk origin (world-space) as vec4
+    // Use Vec4 to match WGSL ChunkInfo (vec4<f32>) and align with GpuVertex layout
     chunk_pos: [f32; 4],
-    // camera position (world-space) as vec4 so shaders can perform view-dependent culling/lighting
-    camera_pos: [f32; 4],
     // size_x == CHUNK_SIZE (X/Z), size_y == CHUNK_HEIGHT (Y)
     size_x: u32,
     size_y: u32,
@@ -197,10 +196,6 @@ struct GpuChunkInfo {
 struct GpuChunkData {
     chunks: HashMap<IVec3, ChunkGpuBuffers>,
 }
-
-// Extracted camera position passed from extract stage into the render sub-app
-#[derive(Resource, Default, Debug)]
-struct ExtractedCameraPos(pub Vec3);
 
 // Use a HashSet so membership checks are O(1) instead of O(n).
 #[derive(Resource, Default, Debug)]
@@ -231,20 +226,22 @@ struct ResetPipeline {
     bind_group_layout: BindGroupLayout,
     meta_buf_one: Buffer,
 }
-
+#[derive(Resource, Default)]
+struct LastCameraPos(pub Vec3);
 fn setup(mut commands: Commands, mut materials: ResMut<Assets<StandardMaterial>>) {
     debug!("Setup function started");
+    let camera_start = Vec3::new(30.0, 40.0, 30.0);
     commands.spawn((
         Camera3d::default(),
-        // Add Projection to set the Far Plane to something huge (e.g., 10,000)
         Projection::Perspective(PerspectiveProjection {
             far: 10000.0,
             ..default()
         }),
-        Transform::from_xyz(30.0, 40.0, 30.0).looking_at(Vec3::new(0.0, 0.0, 0.0), Vec3::Y),
-        // Use the same MSAA sample count as before (4) — restore the original enum variant used by this Bevy version
+        Transform::from_xyz(camera_start.x, camera_start.y, camera_start.z).looking_at(Vec3::new(0.0, 0.0, 0.0), Vec3::Y),
         Msaa::Sample4,
     ));
+    // seed last camera pos so initial speed shows 0
+    commands.insert_resource(LastCameraPos(camera_start));
     debug!("Camera spawned");
 
     commands.spawn((
@@ -282,6 +279,7 @@ fn setup(mut commands: Commands, mut materials: ResMut<Assets<StandardMaterial>>
         TextColor(Color::WHITE),
         StatsText,
     ));
+
     debug!("UI text spawned");
 }
 
@@ -295,32 +293,38 @@ fn update_ui(
     stats: Res<TerrainStats>,
     camera_query: Query<&Transform, With<Camera3d>>,
     mut text_query: Query<&mut Text, With<StatsText>>,
+    time: Res<Time>,
+    mut last_pos: ResMut<LastCameraPos>,
 ) {
     debug!("update_ui function called");
     if let Ok(camera_transform) = camera_query.single() {
         debug!("Camera transform retrieved: {:?}", camera_transform.translation);
         if let Ok(mut text) = text_query.single_mut() {
             let pos = camera_transform.translation;
-            // Forward vector (direction camera is pointing)
             let forward = camera_transform.forward();
-            // Extract yaw/pitch from rotation (YXZ order used elsewhere in project)
             let (yaw, pitch, _roll) = camera_transform.rotation.to_euler(EulerRot::YXZ);
-            // Convert to degrees for easier reading
+
+            let dt = time.delta_secs().max(1e-6);
+            let delta = pos - last_pos.0;
+            let speed_m_s = delta.length() / dt; // meters per second (one voxel = 1 m)
+            let speed_kmh = speed_m_s * 3.6;
+
+            // Update last position for next frame
+            last_pos.0 = pos;
+
             let yaw_deg = yaw.to_degrees();
             let pitch_deg = pitch.to_degrees();
 
-            // Keep existing HUD but add forward vector and yaw/pitch so you can see where you are looking
             **text = format!(
-                "GPU Voxel Terrain (Chunks: {})\nPos: ({:.1}, {:.1}, {:.1})\nForward: ({:.3}, {:.3}, {:.3})\nYaw: {:+.1}° Pitch: {:+.1}°\nWASD: Move | Space/Ctrl: Up/Down | Right Mouse: Look",
+                "GPU Voxel Terrain (Chunks: {})\nSpeed: {:.1} km/h\nPos: ({:.1}, {:.1}, {:.1})\nForward: ({:.3}, {:.3}, {:.3})\nYaw: {:+.1}° Pitch: {:+.1}°\nWASD: Move | Space/Ctrl: Up/Down | Right Mouse: Look",
                 stats.chunk_count,
+                speed_kmh,
                 pos.x, pos.y, pos.z,
                 forward.x, forward.y, forward.z,
                 yaw_deg, pitch_deg
             );
-            debug!("UI text updated: pos=({:.1},{:.1},{:.1}) forward=({:.3},{:.3},{:.3}) yaw={:+\
-            .1} \
-            pitch={:+.1}",
-                pos.x, pos.y, pos.z, forward.x, forward.y, forward.z, yaw_deg, pitch_deg);
+            debug!("UI text updated: pos=({:.1},{:.1},{:.1}) speed={:.1} km/h",
+                pos.x, pos.y, pos.z, speed_kmh);
         }
     }
 }
@@ -342,7 +346,7 @@ fn update_camera(
     };
     debug!("Camera transform retrieved: {:?}", transform.translation);
 
-    let speed = if keys.pressed(KeyCode::ShiftLeft) { 100.0 } else { 20.0 };
+    let speed = if keys.pressed(KeyCode::ShiftLeft) { 20.0 } else { 2.0 };
     let move_speed = speed * time.delta_secs();
 
     // Movement (in local space)
@@ -664,8 +668,14 @@ fn create_voxel_render_pipeline(render_device: &RenderDevice, msaa_samples: u32)
             unclipped_depth: false,
             conservative: false,
         },
-        // Disable depth/stencil for debug so triangles are not hidden by depth testing.
-        depth_stencil: None,
+        // Enable depth/stencil to allow depth testing once a depth attachment is bound in the render pass.
+        depth_stencil: Some(DepthStencilState {
+            format: TextureFormat::Depth32Float,
+            depth_write_enabled: true,
+            depth_compare: CompareFunction::GreaterEqual,
+            stencil: StencilState::default(),
+            bias: DepthBiasState::default(),
+        }),
         fragment: Some(RawFragmentState {
             module: &shader,
             entry_point: Some("fragment"),
@@ -791,13 +801,6 @@ fn extract_chunks(
     commands.insert_resource(ExtractedChunks(active_chunks));
 }
 
-// Extract camera world position from the main world into the render sub-app.
-fn extract_camera_pos(mut commands: Commands, camera_query: bevy::render::Extract<Query<&Transform, With<Camera3d>>>) {
-    // Take the first camera (if any) and publish its translation.
-    let cam_pos = camera_query.iter().next().map(|t| t.translation).unwrap_or(Vec3::ZERO);
-    commands.insert_resource(ExtractedCameraPos(cam_pos));
-}
-
 fn prepare_gpu_chunks(
     mut gpu_data: ResMut<GpuChunkData>,
     mut pending: Option<ResMut<PendingCompute>>, // keep optional but not used here
@@ -807,7 +810,6 @@ fn prepare_gpu_chunks(
     pipeline: Option<Res<VoxelPipeline>>,
     render_pipeline: Option<Res<VoxelRenderPipeline>>,
     on_gpu: Option<Res<ComputePendingOnGpu>>,
-    camera_pos: Option<Res<ExtractedCameraPos>>,
 ) {
     // If the pipeline resource isn't ready yet (e.g. render startup hasn't inserted it), skip work.
     let pipeline = match pipeline {
@@ -841,7 +843,7 @@ fn prepare_gpu_chunks(
         // Number of cells per chunk (including the extra ring)
         let cell_count = grid_x * grid_y * grid_x;
         // Conservative upper bound: allow up to 12 triangles per cell -> 36 vertices per cell
-        let max_vertices = cell_count * 2;
+        let max_vertices = cell_count * MAX_VERTICES_MUL;
 
         let density_buffer = render_device.create_buffer(&BufferDescriptor {
             label: Some("density_buffer"),
@@ -884,16 +886,9 @@ fn prepare_gpu_chunks(
             render_queue.write_buffer(&cell_vertices_buffer, 0, bytemuck::cast_slice(&zeros));
         }
 
-        // Camera position (if available) — default to far away if missing
-        let cam = if let Some(cp) = &camera_pos {
-            cp.0
-        } else {
-            Vec3::new(0.0, 0.0, 0.0)
-        };
         let chunk_info = GpuChunkInfo {
             // build primitive array [x,y,z,w]
             chunk_pos: [world_pos.x, world_pos.y, world_pos.z, 1.0],
-            camera_pos: [cam.x, cam.y, cam.z, 1.0],
             // Store grid dimensions (CHUNK_SIZE+1 etc) so shaders iterate over the larger grid
             size_x: CHUNK_SIZE + 1,
             size_y: CHUNK_HEIGHT + 1,
@@ -1006,7 +1001,7 @@ impl bevy::render::render_graph::ViewNode for VoxelRenderNode {
         &self,
         _graph: &mut RenderGraphContext,
         render_context: &mut bevy::render::renderer::RenderContext<'w>,
-        (target, _camera, extracted_view, _depth, view_uniform_offset): bevy::ecs::query::QueryItem<'w, '_, Self::ViewQuery>,
+        (target, _camera, extracted_view, view_depth, view_uniform_offset): bevy::ecs::query::QueryItem<'w, '_, Self::ViewQuery>,
         world: &'w World,
     ) -> Result<(), bevy::render::render_graph::NodeRunError> {
         debug!("VoxelRenderNode run method called");
@@ -1108,10 +1103,14 @@ impl bevy::render::render_graph::ViewNode for VoxelRenderNode {
             tested += 1;
         }
 
+        // Use the per-view depth attachment provided by Bevy so the render pass and pipeline
+        // have matching, valid depth texture information (correct size and sample count).
+        let depth_attachment = view_depth.get_attachment(StoreOp::Store);
+
         let mut render_pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
             label: Some("voxel_draw_pass"),
             color_attachments: &[Some(target.get_color_attachment())],
-            depth_stencil_attachment: None,
+            depth_stencil_attachment: Some(depth_attachment),
             timestamp_writes: None,
             occlusion_query_set: None,
         });
@@ -1264,4 +1263,3 @@ impl bevy::render::render_graph::ViewNode for VoxelComputeNode {
         Ok(())
     }
 }
-
