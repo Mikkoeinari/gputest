@@ -1,9 +1,16 @@
+// Constants mirrored from Rust to reconstruct world-space chunk origin when using integer chunk indices
+const CHUNK_SIZE_I: i32 = 16;
+const CHUNK_HEIGHT_I: i32 = 196;
+const CHUNK_SIZE_U: u32 = 16u;
+const CHUNK_HEIGHT_U: u32 = 196u;
+const GRID_X: u32 = CHUNK_SIZE_U + 1u;
+const GRID_Y: u32 = CHUNK_HEIGHT_U + 1u;
+
 struct ChunkInfo {
-    // Use vec4 to match the Rust-side uniform layout (vec4-aligned)
-    chunk_pos: vec4<f32>,
-    size_x: u32,
-    size_y: u32,
-    lod: u32,
+    // Pack only X/Z as integers (ivec2). Include two u32 pads so the struct stays 16 bytes in size.
+    chunk_pos_xz: vec2<i32>,
+    pad0: u32,
+    pad1: u32,
 }
 
 struct Vertex {
@@ -74,7 +81,11 @@ fn edge_interp(p0: vec3<f32>, p1: vec3<f32>, v0: f32, v1: f32) -> vec3<f32> {
 }
 
 fn corner_pos(local: vec3<f32>) -> vec3<f32> {
-    return chunk_info.chunk_pos.xyz + local;
+    // Reconstruct world-space base from integer chunk X/Z (y is fixed at 0)
+    let base_x = f32(chunk_info.chunk_pos_xz.x) * f32(CHUNK_SIZE_I);
+    let base_y = 0.0; // chunks spawned only at y=0 in this project
+    let base_z = f32(chunk_info.chunk_pos_xz.y) * f32(CHUNK_SIZE_I);
+    return vec3<f32>(base_x, base_y, base_z) + local;
 }
 
 fn estimate_normal(pos: vec3<f32>) -> vec3<f32> {
@@ -165,8 +176,9 @@ fn add_triangle(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>) {
 // Pass 1: for each cell compute a dual vertex (surface-net style)
 @compute @workgroup_size(4, 4, 4)
 fn generate_vertices(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let size_x = chunk_info.size_x;
-    let size_y = chunk_info.size_y;
+    // Use hardcoded grid dimensions instead of reading them from the uniform
+    let size_x: u32 = GRID_X;
+    let size_y: u32 = GRID_Y;
     if (global_id.x >= size_x || global_id.y >= size_y || global_id.z >= size_x) {
         return;
     }
@@ -178,7 +190,11 @@ fn generate_vertices(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let idx = iy * row + iz * size_x_u + ix;
 
     // sample corner densities for this cell
-    let base = chunk_info.chunk_pos.xyz + vec3<f32>(f32(ix), f32(iy), f32(iz));
+    let base = vec3<f32>(
+        f32(chunk_info.chunk_pos_xz.x) * f32(CHUNK_SIZE_I) + f32(ix),
+        0.0 + f32(iy) * 1.0,
+        f32(chunk_info.chunk_pos_xz.y) * f32(CHUNK_SIZE_I) + f32(iz)
+    );
     let c0 = sample_density(base + vec3<f32>(0.0, 0.0, 0.0));
     let c1 = sample_density(base + vec3<f32>(1.0, 0.0, 0.0));
     let c2 = sample_density(base + vec3<f32>(0.0, 1.0, 0.0));
@@ -248,8 +264,9 @@ fn generate_vertices(@builtin(global_invocation_id) global_id: vec3<u32>) {
 // Pass 2: connect neighboring cell vertices into quads (two triangles) and write into final buffer
 @compute @workgroup_size(4, 4, 4)
 fn emit_triangles(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let size_x = chunk_info.size_x;
-    let size_y = chunk_info.size_y;
+    // Use hardcoded grid dimensions
+    let size_x: u32 = GRID_X;
+    let size_y: u32 = GRID_Y;
     if (global_id.x >= size_x || global_id.y >= size_y || global_id.z >= size_x) {
         return;
     }

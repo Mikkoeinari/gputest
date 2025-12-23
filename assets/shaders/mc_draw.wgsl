@@ -7,13 +7,91 @@ struct View {
     view_proj: mat4x4<f32>,
     // Add view_position if your Rust struct supports it, otherwise we approximate
 };
+fn extract_frustum_planes(view_proj: mat4x4<f32>) -> array<vec4<f32>, 6> {
+    var planes: array<vec4<f32>, 6>;
 
+    // Note: WGSL matrices are column-major, so we access [col][row]
+    // Left plane: row4 + row1
+    planes[0] = vec4<f32>(
+        view_proj[0][3] + view_proj[0][0],
+        view_proj[1][3] + view_proj[1][0],
+        view_proj[2][3] + view_proj[2][0],
+        view_proj[3][3] + view_proj[3][0]
+    );
+
+    // Right plane: row4 - row1
+    planes[1] = vec4<f32>(
+        view_proj[0][3] - view_proj[0][0],
+        view_proj[1][3] - view_proj[1][0],
+        view_proj[2][3] - view_proj[2][0],
+        view_proj[3][3] - view_proj[3][0]
+    );
+
+    // Bottom plane: row4 + row2
+    planes[2] = vec4<f32>(
+        view_proj[0][3] + view_proj[0][1],
+        view_proj[1][3] + view_proj[1][1],
+        view_proj[2][3] + view_proj[2][1],
+        view_proj[3][3] + view_proj[3][1]
+    );
+
+    // Top plane: row4 - row2
+    planes[3] = vec4<f32>(
+        view_proj[0][3] - view_proj[0][1],
+        view_proj[1][3] - view_proj[1][1],
+        view_proj[2][3] - view_proj[2][1],
+        view_proj[3][3] - view_proj[3][1]
+    );
+
+    // Near plane: row4 + row3
+    planes[4] = vec4<f32>(
+        view_proj[0][3] + view_proj[0][2],
+        view_proj[1][3] + view_proj[1][2],
+        view_proj[2][3] + view_proj[2][2],
+        view_proj[3][3] + view_proj[3][2]
+    );
+
+    // Far plane: row4 - row3
+    planes[5] = vec4<f32>(
+        view_proj[0][3] - view_proj[0][2],
+        view_proj[1][3] - view_proj[1][2],
+        view_proj[2][3] - view_proj[2][2],
+        view_proj[3][3] - view_proj[3][2]
+    );
+
+    // Normalize planes with safety check
+    for (var i = 0; i < 6; i++) {
+        let length_sq = dot(planes[i].xyz, planes[i].xyz);
+        if (length_sq > 0.000001) {
+            let inv_length = 1.0 / sqrt(length_sq);
+            planes[i] = planes[i] * inv_length;
+        }
+    }
+
+    return planes;
+}
+
+//// More conservative culling with larger margin
+fn should_cull_vertex(world_position: vec4<f32>) -> bool {
+    let planes = extract_frustum_planes(view.view_proj);
+
+    // Use a larger margin to prevent edge artifacts
+    let margin = 4.0; // Increased margin
+
+    for (var i = 0; i < 6; i++) {
+        let distance = dot(planes[i].xyz, world_position.xyz) + planes[i].w;
+        if (distance < -margin) {
+            return true;
+        }
+    }
+    return false;
+}
 @group(0) @binding(0) var<storage, read> vertices: array<GpuVertex>;
 @group(1) @binding(0) var<uniform> view: View;
 
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
-    @location(0) world_pos: vec3<f32>,
+    @location(0) world_pos: vec4<f32>,
     @location(1) world_normal: vec3<f32>,
     @location(2) depth: f32,
 };
@@ -23,7 +101,7 @@ fn vertex(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     let v = vertices[vertex_index];
     var out: VertexOutput;
 
-    out.world_pos = v.position.xyz;
+    out.world_pos = v.position;
     out.world_normal = normalize(v.normal.xyz); // Ensure normalized
     out.clip_position = view.view_proj * vec4<f32>(v.position.xyz, 1.0);
     out.depth = out.clip_position.w;
@@ -72,8 +150,11 @@ fn triplanar_fbm(p: vec3<f32>, n: vec3<f32>) -> f32 {
 
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
+    if (should_cull_vertex(in.world_pos)){
+        discard;
+    }
     let normal = normalize(in.world_normal);
-    let pos = in.world_pos;
+    let pos = in.world_pos.xyz;
 
     // Slope and Height
     let slope = dot(normal, vec3<f32>(0.0, 1.0, 0.0));
