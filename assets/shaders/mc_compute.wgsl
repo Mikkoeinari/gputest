@@ -62,18 +62,21 @@ fn sample_density(pos: vec3<f32>) -> f32 {
     }
     return base_density - 20.0;
 }
+const m2:mat2x2<f32> = mat2(0.8,-0.6, 0.6, 0.8);
 
-fn fbm(p: vec3<f32>) -> f32 {
-    var value: f32 = 0.0;
-    var amplitude: f32 = 1.0;
-    var frequency: f32 = 0.5;
-    var pos: vec3<f32> = p;
-    for (var i: i32 = 0; i < 3; i = i + 1) {
-        value = value + amplitude * noise3d(pos * frequency);
-        frequency = frequency * 1.0;
-        amplitude = amplitude * 0.5;
+fn fbmH(p: vec3<f32>) -> f32 {
+    var pos: vec3<f32> = p*0.003/250.0;
+    var a: f32 = 0.0;
+    var b: f32 = 1.0;
+    var d: vec2<f32>=vec2(0.0);
+    for (var i: i32 = 0; i < 16; i = i + 1) {
+        let n:vec3 = noise3d(pos);
+        d+=n.yz
+        a+=b*n.x*(1.0/(1.0+dot(d,d)));
+        b*=0.5;
+        pos = m2*pos*2.0;
     }
-    return value;
+    return 250.0*120.0*a;
 }
 
 fn noise3d(p: vec3<f32>) -> f32 {
