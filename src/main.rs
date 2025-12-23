@@ -279,6 +279,55 @@ struct StatsText;
 #[derive(Resource)]
 struct TerrainMaterial(Handle<StandardMaterial>);
 
+// Simple deterministic hash -> [0,1)
+fn hash01(x: f32, y: f32) -> f32 {
+    ((x * 127.1 + y * 311.7).sin() * 43758.5453123).fract()
+}
+
+// compact value-noise used to approximate WGSL terrain on CPU for camera clamping
+fn value_noise2d_cpu(px: f32, py: f32) -> f32 {
+    let ix = px.floor();
+    let iy = py.floor();
+    let fx = px - ix;
+    let fy = py - iy;
+    let u = fx*fx*(3.0 - 2.0*fx);
+    let v = fy*fy*(3.0 - 2.0*fy);
+    let a = hash01(ix, iy);
+    let b = hash01(ix+1.0, iy);
+    let c = hash01(ix, iy+1.0);
+    let d = hash01(ix+1.0, iy+1.0);
+    let ab = a + (b - a) * u;
+    let cd = c + (d - c) * u;
+    ab + (cd - ab) * v
+}
+
+// lightweight port of the WGSL terrain height; fast enough for CPU camera clamping
+fn terrain_height_cpu(x: f32, z: f32) -> f32 {
+    let scale = 0.005;
+    let mut px = x * scale;
+    let mut pz = z * scale;
+    let mut a = 0.0_f32;
+    let mut b = 1.0_f32;
+    let mut dx = 0.0_f32;
+    let mut dz = 0.0_f32;
+    // rotation matrix m2 = [0.8 -0.6; 0.6 0.8]
+    for _ in 0..8 {
+        let n = value_noise2d_cpu(px, pz);
+        let nx = value_noise2d_cpu(px + 0.01, pz) - n;
+        let nz = value_noise2d_cpu(px, pz + 0.01) - n;
+        dx += nx; dz += nz;
+        let d2 = dx*dx + dz*dz;
+        a += b * n / (1.0 + d2);
+        b *= 0.5;
+        // m2 * p * 2.0
+        let tx = 0.8 * px + -0.6 * pz;
+        let tz = 0.6 * px + 0.8 * pz;
+        px = tx * 2.0;
+        pz = tz * 2.0;
+    }
+    80.0 * a
+}
+
 fn update_ui(
     stats: Res<TerrainStats>,
     camera_query: Query<&Transform, With<Camera3d>>,
@@ -361,6 +410,12 @@ fn update_camera(
         transform.rotation = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
     }
 
+    // Compute terrain height at the camera's current X/Z and clamp Y using the CPU port of the WGSL function
+    let cam_x = transform.translation.x;
+    let cam_z = transform.translation.z;
+    let ground_h = terrain_height_cpu(cam_x, cam_z);
+    // keep a small clearance above ground
+    transform.translation.y = transform.translation.y.max(ground_h + 2.0);
 }
 
 fn update_chunks(
@@ -371,7 +426,6 @@ fn update_chunks(
 ) {
     let camera_transform = camera_query.single();
     let mut camera_chunk = world_to_chunk(camera_transform.unwrap().translation);
-    // Force camera_chunk Y to 0 so we only create chunks at ground-level (avoid vertical chunk creation)
     camera_chunk.y = 0;
 
     if camera_chunk == chunk_manager.last_camera_chunk {
@@ -382,7 +436,6 @@ fn update_chunks(
     chunk_manager.chunks.retain(|chunk_data| {
         let distance = (chunk_data.position - camera_chunk).abs();
         if distance.x > VIEW_DISTANCE  || distance.z > VIEW_DISTANCE {
-            // properly schedule entity despawn so extract/prepare won't keep it
             commands.entity(chunk_data.entity).despawn();
             false
         } else {
@@ -391,7 +444,6 @@ fn update_chunks(
     });
 
     for x in -VIEW_DISTANCE..=VIEW_DISTANCE {
-        // Only create chunks at y=0 (single vertical layer of tall chunks)
         for y in 0..=0 {
             for z in -VIEW_DISTANCE..=VIEW_DISTANCE {
                 let chunk_pos = camera_chunk + IVec3::new(x, y, z);
