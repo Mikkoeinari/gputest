@@ -1,7 +1,6 @@
 struct ChunkInfo {
     // Use vec4 to match the Rust-side uniform layout (vec4-aligned)
     chunk_pos: vec4<f32>,
-    // size_x is the X/Z dimension (CHUNK_SIZE), size_y is the vertical (CHUNK_HEIGHT)
     size_x: u32,
     size_y: u32,
     lod: u32,
@@ -29,7 +28,7 @@ fn edge_interp(p0: vec3<f32>, p1: vec3<f32>, v0: f32, v1: f32) -> vec3<f32> {
     if (abs(denom) < 1e-6) {
         return (p0 + p1) * 0.5;
     }
-    let t = v0 / denom; // solves v0 + t*(v1-v0) == 0 -> t = v0/(v0-v1)
+    let t = v0 / denom;
     return p0 + (p1 - p0) * t;
 }
 
@@ -53,7 +52,7 @@ fn estimate_normal(pos: vec3<f32>) -> vec3<f32> {
 
 fn sample_density(pos: vec3<f32>) -> f32 {
     // Multi-octave terrain with caves (original behavior kept for non-debug)
-    let terrain = 20.0 + fbm(pos * 0.02) * 25.0 + fbm(pos * 0.1) * 5.0;
+    let terrain = 20.0 + fbm(pos * 0.02) * 25.0;
     let cave_noise = fbm(pos * 0.08);
     let cave_threshold = 0.6;
     let cave_factor = smoothstep(cave_threshold - 0.1, cave_threshold + 0.1, abs(cave_noise));
@@ -66,13 +65,13 @@ fn sample_density(pos: vec3<f32>) -> f32 {
 
 fn fbm(p: vec3<f32>) -> f32 {
     var value: f32 = 0.0;
-    var amplitude: f32 = 3.0;
-    var frequency: f32 = 0.1;
+    var amplitude: f32 = 1.0;
+    var frequency: f32 = 0.5;
     var pos: vec3<f32> = p;
     for (var i: i32 = 0; i < 3; i = i + 1) {
         value = value + amplitude * noise3d(pos * frequency);
-        frequency = frequency * 5.0;
-        amplitude = amplitude * 0.33;
+        frequency = frequency * 1.0;
+        amplitude = amplitude * 0.5;
     }
     return value;
 }
