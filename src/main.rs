@@ -153,7 +153,7 @@ pub struct ChunkData {
 
 const CHUNK_SIZE: u32 = 16;
 // Use a tall chunk height (256) but only spawn chunks at y=0 to avoid vertical chunk allocation.
-const CHUNK_HEIGHT: u32 = 128;
+const CHUNK_HEIGHT: u32 = 196;
 const VIEW_DISTANCE: i32 = 24;
 const MAX_LOD: u32 = 3;
 const ALIGN_STRIDE: u64 = 256;
@@ -226,7 +226,7 @@ struct ResetPipeline {
 #[derive(Resource, Default)]
 struct LastCameraPos(pub Vec3);
 fn setup(mut commands: Commands, mut materials: ResMut<Assets<StandardMaterial>>) {
-    let camera_start = Vec3::new(30.0, 40.0, 30.0);
+    let camera_start = Vec3::new(30.0, 120.0, 30.0);
     commands.spawn((
         Camera3d::default(),
         Projection::Perspective(PerspectiveProjection {
@@ -329,7 +329,7 @@ fn update_camera(
         }
     };
 
-    let speed = if keys.pressed(KeyCode::ShiftLeft) { 20.0 } else { 2.0 };
+    let speed = if keys.pressed(KeyCode::ShiftLeft) { 200.0 } else { 20.0 };
     let move_speed = speed * time.delta_secs();
 
     // Movement (in local space)
@@ -342,27 +342,25 @@ fn update_camera(
     if keys.pressed(KeyCode::Space) { transform.translation.y += move_speed; }
     if keys.pressed(KeyCode::ControlLeft) { transform.translation.y -= move_speed; }
 
-    // Mouse look when right mouse is held
-    if mouse_button.pressed(MouseButton::Right) {
-        let mut mouse_delta = Vec2::ZERO;
-        for event in mouse_motion_events.read() {
-            mouse_delta += event.delta;
-        }
-
-        if mouse_delta.length_squared() > 0.0 {
-            let sensitivity = 0.003;
-            let (mut yaw, mut pitch, _) = transform.rotation.to_euler(EulerRot::YXZ);
-
-            yaw -= mouse_delta.x * sensitivity;
-            pitch -= mouse_delta.y * sensitivity;
-            pitch = pitch.clamp(
-                -std::f32::consts::FRAC_PI_2 + 0.1,
-                std::f32::consts::FRAC_PI_2 - 0.1,
-            );
-
-            transform.rotation = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
-        }
+    let mut mouse_delta = Vec2::ZERO;
+    for event in mouse_motion_events.read() {
+        mouse_delta += event.delta;
     }
+
+    if mouse_delta.length_squared() > 0.0 {
+        let sensitivity = 0.003;
+        let (mut yaw, mut pitch, _) = transform.rotation.to_euler(EulerRot::YXZ);
+
+        yaw -= mouse_delta.x * sensitivity;
+        pitch -= mouse_delta.y * sensitivity;
+        pitch = pitch.clamp(
+            -std::f32::consts::FRAC_PI_2 + 0.1,
+            std::f32::consts::FRAC_PI_2 - 0.1,
+        );
+
+        transform.rotation = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
+    }
+
 }
 
 fn update_chunks(
@@ -1064,7 +1062,7 @@ impl bevy::render::render_graph::ViewNode for VoxelRenderNode {
 
         drop(render_pass);
 
-        Ok(())
+         Ok(())
      }
  }
 

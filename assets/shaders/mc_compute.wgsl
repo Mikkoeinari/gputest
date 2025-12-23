@@ -21,7 +21,48 @@ struct Vertex {
 @group(0) @binding(5) var<storage, read_write> cell_vertices: array<vec4<f32>>;
 
 const ISO: f32 = 0.0;
+fn value_noise2d(p: vec2<f32>) -> f32 {
+    // Simple value noise using hash3d as a stand-in
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
 
+    let a = hash3d(vec3<f32>(i.x, i.y, 0.0));
+    let b = hash3d(vec3<f32>(i.x + 1.0, i.y, 0.0));
+    let c = hash3d(vec3<f32>(i.x, i.y + 1.0, 0.0));
+    let d = hash3d(vec3<f32>(i.x + 1.0, i.y + 1.0, 0.0));
+
+    let ab = mix(a, b, u.x);
+    let cd = mix(c, d, u.x);
+    return mix(ab, cd, u.y);
+}
+
+fn terrain_height(xz: vec2<f32>) -> f32 {
+    // Parameters similar to Quilez's code
+    let scale = 0.005 ;
+    var p = xz * scale;
+    var a: f32 = 0.0;
+    var b: f32 = 1.0;
+    var d = vec2<f32>(0.0, 0.0);
+    let m2 = mat2x2<f32>(0.8, -0.6, 0.6, 0.8);
+
+    for (var i: i32 = 0; i < 8; i = i + 1) { // Fewer octaves for performance
+        let n = value_noise2d(p);
+        // Fake derivatives using finite differences
+        let dx = value_noise2d(p + vec2<f32>(0.01, 0.0)) - n;
+        let dy = value_noise2d(p + vec2<f32>(0.0, 0.01)) - n;
+        d = d + vec2<f32>(dx, dy);
+        a = a + b * n / (1.0 + dot(d, d));
+        b = b * 0.5;
+        p = m2 * p * 2.0;
+    }
+    return   80.0*a;
+}
+fn sample_density(pos: vec3<f32>) -> f32 {
+    // Use terrain_height for the isosurface
+    let terrain = terrain_height(pos.xz);
+    return pos.y - terrain;
+}
 fn edge_interp(p0: vec3<f32>, p1: vec3<f32>, v0: f32, v1: f32) -> vec3<f32> {
     // Linear interp where sign change occurs
     let denom = (v0 - v1);
@@ -50,33 +91,30 @@ fn estimate_normal(pos: vec3<f32>) -> vec3<f32> {
     return n / len;
 }
 
-fn sample_density(pos: vec3<f32>) -> f32 {
-    // Multi-octave terrain with caves (original behavior kept for non-debug)
-    let terrain = 20.0 + fbm(pos * 0.02) * 25.0;
-    let cave_noise = fbm(pos * 0.08);
-    let cave_threshold = 0.6;
-    let cave_factor = smoothstep(cave_threshold - 0.1, cave_threshold + 0.1, abs(cave_noise));
-    let base_density = pos.y - terrain;
-    if (pos.y < terrain - 5.0 && cave_factor < 0.3) {
-        return -1.0;
-    }
-    return base_density - 20.0;
-}
-const m2:mat2x2<f32> = mat2(0.8,-0.6, 0.6, 0.8);
+//fn sample_density(pos: vec3<f32>) -> f32 {
+//    // Multi-octave terrain with caves (original behavior kept for non-debug)
+//    let terrain = 20.0 + fbm(pos * 0.1) * 5.0+ fbm(pos * 0.05) *5.0;
+//    let cave_noise = fbm(pos * 0.08);
+//    let cave_threshold = 0.6;
+//    let cave_factor = smoothstep(cave_threshold - 0.1, cave_threshold + 0.1, abs(cave_noise));
+//    let base_density = pos.y - terrain;
+//    if (pos.y < terrain - 5.0 && cave_factor < 0.3) {
+//        return -1.0;
+//    }
+//    return base_density - 20.0;
+//}
 
-fn fbmH(p: vec3<f32>) -> f32 {
-    var pos: vec3<f32> = p*0.003/250.0;
-    var a: f32 = 0.0;
-    var b: f32 = 1.0;
-    var d: vec2<f32>=vec2(0.0);
-    for (var i: i32 = 0; i < 16; i = i + 1) {
-        let n:vec3 = noise3d(pos);
-        d+=n.yz
-        a+=b*n.x*(1.0/(1.0+dot(d,d)));
-        b*=0.5;
-        pos = m2*pos*2.0;
+fn fbm(p: vec3<f32>) -> f32 {
+    var value: f32 = 0.0;
+    var amplitude: f32 = 3.0;
+    var frequency: f32 = 0.1;
+    var pos: vec3<f32> = p;
+    for (var i: i32 = 0; i < 3; i = i + 1) {
+        value = value + amplitude * noise3d(pos * frequency);
+        frequency = frequency * 5.0;
+        amplitude = amplitude * 0.33;
     }
-    return 250.0*120.0*a;
+    return value;
 }
 
 fn noise3d(p: vec3<f32>) -> f32 {
