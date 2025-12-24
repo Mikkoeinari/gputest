@@ -13,9 +13,6 @@ use bevy::render::render_graph::RenderGraphExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-
-// When prepare allocates buffers for a chunk it will insert the position into this set
-// so the compute node will dispatch the GPU mesh generation exactly once per prepared chunk.
 #[derive(Resource, Debug)]
 struct ComputePendingOnGpu(Mutex<HashSet<IVec3>>);
 
@@ -23,17 +20,14 @@ impl Default for ComputePendingOnGpu {
     fn default() -> Self { ComputePendingOnGpu(Mutex::new(HashSet::new())) }
 }
 
-// Minimal reset item holding GPU buffer handles required by the reset compute shader
 #[derive(Debug)]
 struct ResetItem {
-    // only the counter_buffer is consumed by the reset shader path today
     pub counter_buffer: Buffer,
 }
 
 #[derive(Resource, Default, Debug)]
 struct ResetQueue(pub Vec<ResetItem>);
 
-// Per-frame flag to ensure compute+reset run exactly once per frame (not once per view).
 #[derive(Resource, Debug)]
 struct ComputeIssued(AtomicBool);
 
@@ -43,8 +37,6 @@ impl Default for ComputeIssued {
     }
 }
 
-// Clears the per-frame compute-issued flag in the extract stage so the render-phase
-// compute node will run exactly once per frame.
 fn clear_compute_issued(mut issued: ResMut<ComputeIssued>) {
     issued.0.store(false, Ordering::SeqCst);
 }
@@ -67,30 +59,19 @@ impl Plugin for VoxelTerrainPlugin {
             .init_resource::<TerrainStats>();
 
         let render_app = app.sub_app_mut(RenderApp);
-        // Register our render node into the core 3d subgraph so it runs during the main pass sequence.
-        // We'll attach it to `Node3d::MainOpaquePass` so it runs during the main opaque pass.
-        // Register the view node to run during the main opaque pass so it runs with the main pipeline.
-        // Register compute node to run at the start of the main pass (before drawing)
+
         render_app.add_render_graph_node::<bevy::render::render_graph::ViewNodeRunner<VoxelComputeNode>>(Core3d, Node3d::StartMainPass);
         render_app.add_render_graph_node::<bevy::render::render_graph::ViewNodeRunner<VoxelRenderNode>>(Core3d, Node3d::MainOpaquePass);
-        // Compute dispatch will be performed inside the render ViewNode for now
-        // (a dedicated RenderGraph compute node can be added later when trait bounds are stable).
 
         render_app
-            // track compute dispatch per-frame so we only run compute once (not once per view)
             .init_resource::<ComputeIssued>()
-            // track pending compute chunks that have buffers allocated on GPU (consumed by compute node)
             .init_resource::<ComputePendingOnGpu>()
-            // queue of removed GPU buffers to reset on GPU (filled during extract)
             .init_resource::<ResetQueue>()
-            // Defer VoxelPipeline creation until the render sub-app where RenderDevice exists
             .init_resource::<GpuChunkData>()
-            // create pipelines during the Render schedule so RenderDevice is available and the resources
-            // will be present when render graph nodes run
+
             .add_systems(Render, setup_voxel_pipeline)
             .add_systems(ExtractSchedule, (clear_compute_issued, extract_chunks))
             .add_systems(Render, (prepare_gpu_chunks, queue_compute_work).chain())
-            // Register the render-graph changes during the render app STARTUP so core nodes are present
             .add_systems(Startup, setup_render_graph_node_and_edge);
     }
 }
@@ -99,9 +80,6 @@ fn setup_render_graph_node_and_edge(mut render_graph: ResMut<render_graph::Rende
     if *done {
         return;
     }
-    // Ensure the compute node (StartMainPass) runs before the MainOpaquePass so compute writes
-    // to buffers are recorded in the same frame before draw commands execute.
-    // add_node_edge takes (output_node, input_node) where each implements RenderLabel; Node3d implements RenderLabel.
     render_graph.add_node_edge(Node3d::StartMainPass, Node3d::MainOpaquePass);
     *done = true;
 }
@@ -129,16 +107,14 @@ pub struct ChunkData {
 }
 
 const CHUNK_SIZE: u32 = 16;
-// Use a tall chunk height (256) but only spawn chunks at y=0 to avoid vertical chunk allocation.
 const CHUNK_HEIGHT: u32 = 196;
-const VIEW_DISTANCE: i32 = 24;
+const VIEW_DISTANCE: i32 = 12;
 const ALIGN_STRIDE: u64 = 256;
 const MAX_VERTICES_MUL: usize = 1;
 
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct GpuVertex {
-    // vec3 in WGSL is padded to 16 bytes; use vec4-sized fields for safe layout
     position: [f32; 4],
     normal: [f32; 4],
 }
@@ -146,7 +122,6 @@ struct GpuVertex {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct GpuChunkInfo {
-    // Only X/Z indices and minimal padding to match WGSL ChunkInfo (vec2<i32> + 2 u32 pads)
     chunk_pos_xz: [i32; 2],
     pad0: u32,
     pad1: u32,
@@ -157,7 +132,6 @@ struct GpuChunkData {
     chunks: HashMap<IVec3, ChunkGpuBuffers>,
 }
 
-// Use a HashSet so membership checks are O(1) instead of O(n).
 #[derive(Resource, Default, Debug)]
 struct ExtractedChunks(std::collections::HashSet<IVec3>);
 
@@ -171,7 +145,6 @@ struct ChunkGpuBuffers {
     indirect_buffer: Buffer,
     cell_vertices_buffer: Buffer,
     bind_group: BindGroup,
-    // draw bind group used by the render pipeline (kept alive in GPU data)
     draw_bind_group: Option<BindGroup>,
 }
 
@@ -194,7 +167,6 @@ fn setup(mut commands: Commands, mut materials: ResMut<Assets<StandardMaterial>>
         Transform::from_xyz(camera_start.x, camera_start.y, camera_start.z).looking_at(Vec3::new(0.0, 0.0, 0.0), Vec3::Y),
         Msaa::Sample4,
     ));
-    // seed last camera pos so initial speed shows 0
     commands.insert_resource(LastCameraPos(camera_start));
 
     commands.spawn((
@@ -212,8 +184,6 @@ fn setup(mut commands: Commands, mut materials: ResMut<Assets<StandardMaterial>>
         affects_lightmapped_meshes: false,
     });
 
-
-
     commands.spawn((
         Text::new("GPU Voxel Terrain\nWASD: Move | Space/Ctrl: Up/Down | Right Mouse: Look"),
         Node {
@@ -229,67 +199,6 @@ fn setup(mut commands: Commands, mut materials: ResMut<Assets<StandardMaterial>>
 
 #[derive(Component)]
 struct StatsText;
-
-#[derive(Resource)]
-struct TerrainMaterial(Handle<StandardMaterial>);
-
-// High-precision (f64) port of hash3d and value-noise to reduce numerical mismatch with WGSL
-// fn hash3d_cpu_f64(px: f64, py: f64, pz: f64) -> f64 {
-//     // fract(p * 0.1031)
-//     let mut x = (px * 0.1031_f64) - (px * 0.1031_f64).floor();
-//     let mut y = (py * 0.1031_f64) - (py * 0.1031_f64).floor();
-//     let mut z = (pz * 0.1031_f64) - (pz * 0.1031_f64).floor();
-//     // p3 = p3 + dot(p3, p3.yzx + 33.33)
-//     // p3.yzx = (y,z,x)
-//     let dotv = x * (y + 33.33_f64) + y * (z + 33.33_f64) + z * (x + 33.33_f64);
-//     x += dotv; y += dotv; z += dotv;
-//     let val = (x + y) * z;
-//     val - val.floor()
-// }
-
-// fn value_noise2d_cpu_f64(px: f64, py: f64) -> f64 {
-//     let ix = px.floor();
-//     let iy = py.floor();
-//     let fx = px - ix;
-//     let fy = py - iy;
-//     let u = fx * fx * (3.0_f64 - 2.0_f64 * fx);
-//     let v = fy * fy * (3.0_f64 - 2.0_f64 * fy);
-//     let a = hash3d_cpu_f64(ix, iy, 0.0_f64);
-//     let b = hash3d_cpu_f64(ix + 1.0_f64, iy, 0.0_f64);
-//     let c = hash3d_cpu_f64(ix, iy + 1.0_f64, 0.0_f64);
-//     let d = hash3d_cpu_f64(ix + 1.0_f64, iy + 1.0_f64, 0.0_f64);
-//     let ab = a + (b - a) * u;
-//     let cd = c + (d - c) * u;
-//     ab + (cd - ab) * v
-// }
-
-// Replace the previous f32 implementation with a numerically more robust variant using f64 intermediates
-// fn terrain_height_cpu(x: f32, z: f32) -> f32 {
-//     // Match WGSL: scale 0.005
-//     let scale_f = 0.005_f64;
-//     let mut px = (x as f64) * scale_f;
-//     let mut pz = (z as f64) * scale_f;
-//     let mut a = 0.0_f64;
-//     let mut b = 1.0_f64;
-//     let mut dx = 0.0_f64;
-//     let mut dz = 0.0_f64;
-//     for _ in 0..8 {
-//         let n = value_noise2d_cpu_f64(px, pz);
-//         let nx = value_noise2d_cpu_f64(px + 0.01_f64, pz) - n;
-//         let nz = value_noise2d_cpu_f64(px, pz + 0.01_f64) - n;
-//         dx += nx; dz += nz;
-//         let d2 = dx*dx + dz*dz;
-//         a += b * n / (1.0_f64 + d2);
-//         b *= 0.5_f64;
-//         // m2 * p * 2.0 where m2 = [[0.8, -0.6],[0.6,0.8]]
-//         let tx = 0.8_f64 * px + -0.6_f64 * pz;
-//         let tz = 0.6_f64 * px + 0.8_f64 * pz;
-//         px = tx * 2.0_f64;
-//         pz = tz * 2.0_f64;
-//     }
-//     // Return as f32; multiply by 80.0 to match WGSL
-//     (80.0_f64 * a) as f32
-// }
 
 fn update_ui(
     stats: Res<TerrainStats>,
@@ -309,7 +218,6 @@ fn update_ui(
             let speed_m_s = delta.length() / dt; // meters per second (one voxel = 1 m)
             let speed_kmh = speed_m_s * 3.6;
 
-            // Update last position for next frame
             last_pos.0 = pos;
 
             let yaw_deg = yaw.to_degrees();
@@ -344,7 +252,6 @@ fn update_camera(
     let speed = if keys.pressed(KeyCode::ShiftLeft) { 200.0 } else { 20.0 };
     let move_speed = speed * time.delta_secs();
 
-    // Movement (in local space) - build a single proposed translation
     let forward = transform.forward();
     let right = transform.right();
     let mut proposed = transform.translation;
@@ -352,7 +259,6 @@ fn update_camera(
     if keys.pressed(KeyCode::KeyS) { proposed -= forward * move_speed; }
     if keys.pressed(KeyCode::KeyA) { proposed -= right * move_speed; }
     if keys.pressed(KeyCode::KeyD) { proposed += right * move_speed; }
-    // Vertical movement keys still affect Y but we'll clamp below
     if keys.pressed(KeyCode::Space) { proposed.y += move_speed; }
     if keys.pressed(KeyCode::ControlLeft) { proposed.y -= move_speed; }
 
@@ -375,15 +281,6 @@ fn update_camera(
         transform.rotation = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
     }
 
-    // // Compute terrain height at the proposed X/Z and clamp proposed Y using the CPU port of the WGSL function
-    // let ground_h = terrain_height_cpu(proposed.x.ceil(), proposed.z.ceil());
-    // // clearance above ground
-    // let clearance = 100.0_f32;
-    // if proposed.y < ground_h + clearance {
-    //     proposed.y = ground_h + clearance;
-    // }
-
-    // commit the proposed translation
     transform.translation = proposed;
 }
 
@@ -427,8 +324,6 @@ fn update_chunks(
                     continue;
                 }
 
-
-                // Spawn chunk entity (GPU will generate mesh)
                 let entity = commands.spawn((
                     Transform::from_translation(chunk_to_world(chunk_pos)),
                     Visibility::default(),
@@ -524,7 +419,6 @@ fn create_voxel_pipeline(render_device: &RenderDevice) -> VoxelPipeline {
             },
             count: None,
         },
-        // binding 4: indirect args buffer (storage) written by compute and consumed by draw_indirect
         BindGroupLayoutEntry {
             binding: 4,
             visibility: ShaderStages::COMPUTE,
@@ -535,7 +429,6 @@ fn create_voxel_pipeline(render_device: &RenderDevice) -> VoxelPipeline {
             },
             count: None,
         },
-        // binding 5: per-cell dual vertex buffer
         BindGroupLayoutEntry {
             binding: 5,
             visibility: ShaderStages::COMPUTE,
@@ -550,7 +443,6 @@ fn create_voxel_pipeline(render_device: &RenderDevice) -> VoxelPipeline {
 
     let bind_group_layout = render_device.create_bind_group_layout("voxel_bind_group_layout", &entries);
 
-    // create_shader_module is unsafe in some bevy versions; wrap call in unsafe block
     let shader = unsafe {
         render_device.create_shader_module(ShaderModuleDescriptor {
             label: Some("voxel_compute_shader"),
@@ -588,11 +480,8 @@ fn create_voxel_pipeline(render_device: &RenderDevice) -> VoxelPipeline {
 #[derive(Resource, Clone)]
 struct VoxelRenderPipeline {
     pipeline: RenderPipeline,
-    // draw bind group layout (group 0) containing vertex buffer
     bind_group_layout: BindGroupLayout,
-    // view bind group layout (group 1) for the clip_from_world uniform
     view_bind_group_layout: BindGroupLayout,
-    // number of MSAA samples used when creating the pipeline
     _msaa_samples: u32,
 }
 
@@ -606,7 +495,6 @@ impl std::fmt::Debug for VoxelRenderPipeline {
 }
 
 fn create_voxel_render_pipeline(render_device: &RenderDevice, msaa_samples: u32) -> VoxelRenderPipeline {
-    // Vertex/fragment shader from assets/shaders/mc_draw.wgsl
     let shader = unsafe {
         render_device.create_shader_module(ShaderModuleDescriptor {
             label: Some("mc_draw_shader"),
@@ -614,7 +502,6 @@ fn create_voxel_render_pipeline(render_device: &RenderDevice, msaa_samples: u32)
         })
     };
 
-    // Bind group layout: group(0) binding(0) -> read-only storage buffer with mesh vertices
     let draw_bind_group_layout = render_device.create_bind_group_layout("mc_draw_bindgroup_layout", &[
         BindGroupLayoutEntry {
             binding: 0,
@@ -641,10 +528,8 @@ fn create_voxel_render_pipeline(render_device: &RenderDevice, msaa_samples: u32)
         }
     ]);
 
-    // Create pipeline layout
     let pipeline_layout = render_device.create_pipeline_layout(&PipelineLayoutDescriptor {
         label: Some("mc_draw_pipeline_layout"),
-        // draw_bind_group_layout is group(0), view_bind_group_layout is group(1)
         bind_group_layouts: &[&draw_bind_group_layout, &view_bind_group_layout],
         push_constant_ranges: &[],
     });
@@ -662,13 +547,11 @@ fn create_voxel_render_pipeline(render_device: &RenderDevice, msaa_samples: u32)
             topology: PrimitiveTopology::TriangleList,
             strip_index_format: None,
             front_face: FrontFace::Ccw,
-            // Disable culling for debugging so single-triangle tests aren't culled.
             cull_mode: None,
             polygon_mode: PolygonMode::Fill,
             unclipped_depth: false,
             conservative: false,
         },
-        // Enable depth/stencil to allow depth testing once a depth attachment is bound in the render pass.
         depth_stencil: Some(DepthStencilState {
             format: TextureFormat::Depth32Float,
             depth_write_enabled: true,
@@ -696,18 +579,14 @@ fn create_voxel_render_pipeline(render_device: &RenderDevice, msaa_samples: u32)
     VoxelRenderPipeline { pipeline: render_pipeline, bind_group_layout: draw_bind_group_layout, view_bind_group_layout, _msaa_samples: msaa_samples }
 }
 
-// Update setup_voxel_pipeline to also create the render pipeline resource
 fn setup_voxel_pipeline(mut commands: Commands, render_device: Res<RenderDevice>) {
-    // Use a fixed sample count (4) — you reported this stopped the encoder crashes during testing.
     let pipeline = create_voxel_pipeline(&render_device);
     commands.insert_resource(pipeline);
 
-    // Use 4x MSAA to match the camera setting and original configuration.
     let samples = 4u32;
     let render_pipeline = create_voxel_render_pipeline(&render_device, samples);
     commands.insert_resource(render_pipeline.clone());
 
-    // Create reset compute pipeline and bind group so we can zero counters on the GPU each frame
     let reset_shader = unsafe {
         render_device.create_shader_module(ShaderModuleDescriptor {
             label: Some("voxel_reset_shader"),
@@ -745,7 +624,6 @@ fn setup_voxel_pipeline(mut commands: Commands, render_device: Res<RenderDevice>
         cache: None,
     });
 
-    // meta uniform with number of counters (u32) for single-counter dispatch
     let meta_buf_one = render_device.create_buffer_with_data(&BufferInitDescriptor {
         label: Some("reset_meta_one"),
         contents: bytemuck::cast_slice(&[1u32, 0u32]),
@@ -759,17 +637,14 @@ fn extract_chunks(
     mut gpu_data: ResMut<GpuChunkData>,
     chunks: bevy::render::Extract<Query<&VoxelChunk>>,
 ) {
-    // Build the set of active chunk positions from the main world (via Extract wrapper)
     let active_chunks: HashSet<IVec3> = chunks.iter().map(|c| c.position).collect();
 
-    // Efficiently prune old GPU entries using O(1) HashSet lookups
     let before = gpu_data.chunks.len();
     gpu_data.chunks.retain(|pos, _| active_chunks.contains(pos));
     let after = gpu_data.chunks.len();
     if before != after {
     }
 
-    // Publish the set of extracted chunk positions as a resource for the Render schedule to consume
     commands.insert_resource(ExtractedChunks(active_chunks));
 }
 
@@ -782,7 +657,6 @@ fn prepare_gpu_chunks(
     render_pipeline: Option<Res<VoxelRenderPipeline>>,
     on_gpu: Option<Res<ComputePendingOnGpu>>,
 ) {
-    // If the pipeline resource isn't ready yet (e.g. render startup hasn't inserted it), skip work.
     let pipeline = match pipeline {
         Some(p) => p,
         None => return,
@@ -791,25 +665,20 @@ fn prepare_gpu_chunks(
     let chunk_set = match extracted {
         Some(res) => res.0.clone(),
         None => {
-            // Nothing extracted this frame yet
             return;
         }
     };
 
     for chunk_pos in chunk_set.iter() {
-        // We don't have the VoxelChunk struct here (only positions). For LOD, default to 0 for now.
         let _lod = 0u32;
         if gpu_data.chunks.contains_key(chunk_pos) {
             continue;
         }
 
-        // use separate XZ and Y sizes; grid size = CHUNK_SIZE+1 so shaders iterate over the full grid
         let grid_x = (CHUNK_SIZE + 1) as usize;
         let grid_y = (CHUNK_HEIGHT + 1) as usize;
         let density_size = grid_x * grid_y * grid_x;
-        // Number of cells per chunk (including the extra ring)
         let cell_count = grid_x * grid_y * grid_x;
-        // Conservative upper bound: allow up to 12 triangles per cell -> 36 vertices per cell
         let max_vertices = cell_count * MAX_VERTICES_MUL;
 
         let density_buffer = render_device.create_buffer(&BufferDescriptor {
@@ -822,14 +691,12 @@ fn prepare_gpu_chunks(
         let vertex_buffer = render_device.create_buffer(&BufferDescriptor {
             label: Some("vertex_buffer"),
             size: (max_vertices * std::mem::size_of::<GpuVertex>()) as u64,
-            // Need COPY_DST so CPU-side write_buffer is valid.
             usage: BufferUsages::STORAGE | BufferUsages::VERTEX | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
 
 
 
-        // Allocate per-chunk counter buffer with stride ALIGN_STRIDE so it's compatible with the reset WGSL layout
         let counter_buffer = render_device.create_buffer(&BufferDescriptor {
             label: Some("counter_buffer"),
             size: ALIGN_STRIDE,
@@ -837,23 +704,18 @@ fn prepare_gpu_chunks(
             mapped_at_creation: false,
         });
 
-        // Allocate per-cell dual vertex buffer (vec4 per cell). Use grid counts so the buffer includes
-        // the extra ring at chunk boundaries. w>0 indicates valid.
         let cell_vertices_buffer = render_device.create_buffer(&BufferDescriptor {
             label: Some("cell_vertices_buffer"),
             size: (cell_count * std::mem::size_of::<[f32;4]>()) as u64,
             usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        // Zero-init the cell_vertices buffer so w==0 for all cells until the compute shader writes valid vertices.
-        // This prevents GPU/driver garbage from being interpreted as valid vertex data.
         {
             let zeros: Vec<f32> = vec![0.0f32; cell_count * 4];
             render_queue.write_buffer(&cell_vertices_buffer, 0, bytemuck::cast_slice(&zeros));
         }
 
         let chunk_info = GpuChunkInfo {
-            // store integer chunk indices (x,z); y is ignored (chunks at y=0)
             chunk_pos_xz: [chunk_pos.x, chunk_pos.z],
             pad0: 0,
             pad1: 0,
@@ -865,10 +727,7 @@ fn prepare_gpu_chunks(
             usage: BufferUsages::UNIFORM,
         });
 
-        // Initialize the indirect args so draw_indirect has instance_count=1. We'll copy the
-        // actual vertex count (u32) from the per-chunk counter buffer into indirect_args[0]
-        // after the compute pass completes on the GPU.
-        // Layout: [vertex_count, instance_count, first_vertex, first_instance]
+
         let indirect_args: [u32; 4] = [0, 1, 0, 0];
         let indirect_buffer = render_device.create_buffer_with_data(&BufferInitDescriptor {
             label: Some("chunk_indirect_args"),
@@ -889,7 +748,6 @@ fn prepare_gpu_chunks(
             )),
         );
 
-        // Create draw bind group if the render pipeline (and its bind group layout) is available.
         let draw_bg = if let Some(render_pipeline) = &render_pipeline {
             Some(render_device.create_bind_group(
                 "voxel_draw_bg",
@@ -900,7 +758,6 @@ fn prepare_gpu_chunks(
             None
         };
 
-        // Zero the atomic counter initially so atomicAdd starts from 0.
         render_queue.write_buffer(&counter_buffer, 0, bytemuck::cast_slice(&[0u32]));
 
         gpu_data.chunks.insert(*chunk_pos, ChunkGpuBuffers {
@@ -913,7 +770,6 @@ fn prepare_gpu_chunks(
             bind_group,
             draw_bind_group: draw_bg,
         });
-        // Register the newly-allocated chunk with the GPU-pending set so the compute node will process it once
         if let Some(on_gpu) = &on_gpu {
             if let Ok(mut guard) = on_gpu.0.lock() {
                 guard.insert(*chunk_pos);
@@ -922,24 +778,19 @@ fn prepare_gpu_chunks(
     }
 }
 fn queue_compute_work(gpu_data: Res<GpuChunkData>, render_queue: Res<RenderQueue>, reset_pipeline: Option<Res<ResetPipeline>>) {
-    // If we have a GPU-side reset compute pipeline available, prefer that and skip CPU writes.
     if reset_pipeline.is_some() {
         return;
     }
-    // Fallback: reset per-chunk atomic counters on the CPU if GPU reset isn't available.
     let zero = [0u32];
     for buffers in gpu_data.chunks.values() {
         render_queue.write_buffer(&buffers.counter_buffer, 0, bytemuck::cast_slice(&zero));
     }
 }
 
-// VoxelRenderNode implemented as a ViewNode so it runs once per view
 #[derive(Default)]
 struct VoxelRenderNode;
 
 impl bevy::render::render_graph::ViewNode for VoxelRenderNode {
-    // Bevy's ViewNode runner expects the view query order to be
-    // (&ViewTarget, &ExtractedCamera, &ExtractedView, &ViewDepthTexture, &ViewUniformOffset)
     type ViewQuery = (
         &'static ViewTarget,
         &'static ExtractedCamera,
@@ -948,7 +799,6 @@ impl bevy::render::render_graph::ViewNode for VoxelRenderNode {
         &'static ViewUniformOffset,
     );
 
-    // Correct the `run` method signature to match the `ViewNode` trait
     fn run<'w>(
         &self,
         _graph: &mut RenderGraphContext,
@@ -960,7 +810,6 @@ impl bevy::render::render_graph::ViewNode for VoxelRenderNode {
             debug!("VoxelPipeline resource not found (compute skipped)");
         }
 
-        // Get the render pipeline and GPU chunk data into variables for use by reset/compute/draw.
         let render_pipeline = match world.get_resource::<VoxelRenderPipeline>() {
             Some(rp) => rp,
             None => {
@@ -977,23 +826,17 @@ impl bevy::render::render_graph::ViewNode for VoxelRenderNode {
             }
         };
 
-        // Ensure we have a RenderDevice to create ephemeral bind groups if needed
         let render_device = match world.get_resource::<RenderDevice>() {
             Some(d) => d,
             None => return Ok(()),
         };
 
-
-        // Build clip_from_world array (use identity when the extracted view lacks one)
         let clip_from_world_array = if let Some(mat) = _extracted_view.clip_from_world {
             mat.to_cols_array()
         } else {
             Mat4::IDENTITY.to_cols_array()
         };
 
-        // Use Bevy's shared ViewUniforms resource instead of creating a new buffer every frame.
-        // This provides a single large uniform buffer containing all views; we create a bind
-        // group that references that buffer and use the per-view dynamic offset when binding.
         let view_uniforms = world.resource::<bevy::render::view::ViewUniforms>();
         let view_binding = view_uniforms.uniforms.binding().unwrap();
         let view_bg = render_device.create_bind_group(
@@ -1002,9 +845,6 @@ impl bevy::render::render_graph::ViewNode for VoxelRenderNode {
             &BindGroupEntries::sequential((view_binding,)),
         );
 
-        // DEBUG: CPU-side check — transform a sample vertex from a few chunks into clip/NDC space
-        // to verify whether they end up inside the view frustum.
-        // Convert array->[f32;16] into Mat4 (column-major) the same way WGSL uses it.
         let clip_from_world_mat = Mat4::from_cols_array(&clip_from_world_array);
         let mut tested = 0usize;
         for (pos, _buffers) in gpu_data.chunks.iter() {
@@ -1018,14 +858,11 @@ impl bevy::render::render_graph::ViewNode for VoxelRenderNode {
             for v in debug_vs.iter() {
                 let v4 = clip_from_world_mat * v.extend(1.0);
                 if v4.w.abs() > f32::EPSILON {
-                    // ndc could be computed for debug printing: v4.truncate() / v4.w;
                 }
             }
             tested += 1;
         }
 
-        // Use the per-view depth attachment provided by Bevy so the render pass and pipeline
-        // have matching, valid depth texture information (correct size and sample count).
         let depth_attachment = view_depth.get_attachment(StoreOp::Store);
 
         let mut render_pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
@@ -1036,7 +873,6 @@ impl bevy::render::render_graph::ViewNode for VoxelRenderNode {
             occlusion_query_set: None,
         });
 
-        // Bind the render pipeline created during setup so draws are valid.
         render_pass.set_render_pipeline(&render_pipeline.pipeline);
 
 
@@ -1046,9 +882,7 @@ impl bevy::render::render_graph::ViewNode for VoxelRenderNode {
                 None => continue,
             };
             render_pass.set_bind_group(0, mesh_bg, &[]);
-            // set view uniform at group index 1; provide the per-view dynamic offset
             render_pass.set_bind_group(1, &view_bg, &[view_uniform_offset.offset]);
-            // Issue draw_indirect using the chunk's indirect buffer (contains: vertex_count, instance_count, first_vertex, first_instance)
             render_pass.draw_indirect(&buffers.indirect_buffer, 0);
         }
 
@@ -1059,7 +893,6 @@ impl bevy::render::render_graph::ViewNode for VoxelRenderNode {
  }
 
 
-// VoxelComputeNode implemented as a ViewNode to run compute passes before the main render pass
 #[derive(Default)]
 struct VoxelComputeNode;
 
@@ -1083,9 +916,6 @@ impl bevy::render::render_graph::ViewNode for VoxelComputeNode {
         let gpu_data = world.get_resource::<GpuChunkData>().unwrap();
         let render_device = world.get_resource::<RenderDevice>().unwrap();
 
-        // Only run the reset+compute once per frame. `clear_compute_issued` resets the
-        // flag at extract time (once per frame). Here we CAS false->true; if we lose the
-        // race (another view already ran compute), skip.
         if let Some(issued) = world.get_resource::<ComputeIssued>() {
             let did_set = issued.0.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok();
             if !did_set {
@@ -1094,7 +924,6 @@ impl bevy::render::render_graph::ViewNode for VoxelComputeNode {
         } else {
         }
 
-        // GPU-side counter reset for chunks that were removed (ResetQueue filled during extract)
         if let Some(reset) = world.get_resource::<ResetPipeline>() {
             if let Some(reset_queue) = world.get_resource::<ResetQueue>() {
                 if !reset_queue.0.is_empty() {
@@ -1110,24 +939,19 @@ impl bevy::render::render_graph::ViewNode for VoxelComputeNode {
             }
         }
 
-        // Dispatch compute passes only for chunks that are pending on the GPU (newly allocated buffers)
         if let Some(voxel_pipe) = world.get_resource::<VoxelPipeline>() {
             if let Some(on_gpu) = world.get_resource::<ComputePendingOnGpu>() {
-                // Drain the pending set under the mutex so we can issue compute for each once
                 if let Ok(mut guard) = on_gpu.0.lock() {
                     if !guard.is_empty() {
                         let pending_list: Vec<IVec3> = guard.drain().collect();
                         let mut cpass = render_context.command_encoder().begin_compute_pass(&ComputePassDescriptor { label: Some("voxel_compute_pass"), timestamp_writes: None });
-                        // compute workgroup counts using ceil division to cover the full range when sizes
-                        // are not exact multiples of the WGSL workgroup size (4)
+
                         const WG_SIZE: u32 = 4;
-                        // Shader expects grid dimensions = CHUNK_SIZE+1 and CHUNK_HEIGHT+1
                         let grid_x = CHUNK_SIZE + 1;
                         let grid_y = CHUNK_HEIGHT + 1;
                         let workgroups_xz = ((grid_x + WG_SIZE - 1) / WG_SIZE).max(1);
                         let workgroups_y = ((grid_y + WG_SIZE - 1) / WG_SIZE).max(1);
 
-                        // First pass: generate per-cell dual vertices
                         cpass.set_pipeline(&voxel_pipe.compute_pipeline_gen);
                         for pos in pending_list.iter() {
                             if let Some(buffers) = gpu_data.chunks.get(pos) {
@@ -1136,7 +960,6 @@ impl bevy::render::render_graph::ViewNode for VoxelComputeNode {
                             }
                         }
 
-                        // Second pass: emit triangles connecting dual vertices
                         cpass.set_pipeline(&voxel_pipe.compute_pipeline_emit);
                         for pos in pending_list.iter() {
                             if let Some(buffers) = gpu_data.chunks.get(pos) {
@@ -1146,11 +969,8 @@ impl bevy::render::render_graph::ViewNode for VoxelComputeNode {
                         }
                         drop(cpass);
 
-                        // Copy per-chunk counter (u32) into the indirect buffer's vertex_count field so draw_indirect uses it.
-                        // This must happen after compute dispatch in the same encoder to preserve ordering.
                         for pos in pending_list.iter() {
                             if let Some(buffers) = gpu_data.chunks.get(pos) {
-                                // Copy 4 bytes (u32) from counter_buffer offset 0 -> indirect_buffer offset 0
                                 render_context.command_encoder().copy_buffer_to_buffer(
                                     &buffers.counter_buffer,
                                     0,
